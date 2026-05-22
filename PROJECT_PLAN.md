@@ -1,28 +1,21 @@
 # Video RAG — Project Plan & SOP
 
-> **Goal**: Build a production-grade Video RAG system that takes a YouTube URL, visually understands the video frame by frame using Gemini's vision model, indexes frame descriptions in ChromaDB, and exposes an interactive Q&A interface deployed live on Streamlit Cloud.
+> **Goal**: Build a production-grade Visual + Audio RAG system that takes a YouTube URL, understands the video frame by frame using a local vision model, downloads auto-generated captions, indexes both in ChromaDB, and exposes an interactive Q&A interface via Streamlit.
 
 ---
 
 ## Table of Contents
 
 1. [Project Overview](#1-project-overview)
-2. [Why Visual RAG vs Transcript RAG](#2-why-visual-rag-vs-transcript-rag)
+2. [Why Visual + Audio RAG](#2-why-visual--audio-rag)
 3. [System Architecture](#3-system-architecture)
 4. [Tech Stack & Rationale](#4-tech-stack--rationale)
 5. [Directory Structure](#5-directory-structure)
 6. [Implementation Phases](#6-implementation-phases)
-   - [Phase 1 — Scaffolding & Config](#phase-1--scaffolding--config)
-   - [Phase 2 — Ingestion Pipeline](#phase-2--ingestion-pipeline)
-   - [Phase 3 — Query Pipeline](#phase-3--query-pipeline)
-   - [Phase 4 — Streamlit UI](#phase-4--streamlit-ui)
-   - [Phase 5 — Testing](#phase-5--testing)
-   - [Phase 6 — Deployment](#phase-6--deployment)
-7. [API & Rate Limit Budget](#7-api--rate-limit-budget)
-8. [Streamlit Cloud Deployment SOP](#8-streamlit-cloud-deployment-sop)
-9. [GitHub Portfolio Setup](#9-github-portfolio-setup)
-10. [Tuning Knobs](#10-tuning-knobs)
-11. [Common Errors & Fixes](#11-common-errors--fixes)
+7. [Streamlit Cloud Deployment SOP](#7-streamlit-cloud-deployment-sop)
+8. [GitHub Portfolio Setup](#8-github-portfolio-setup)
+9. [Tuning Knobs](#9-tuning-knobs)
+10. [Common Errors & Fixes](#10-common-errors--fixes)
 
 ---
 
@@ -32,27 +25,27 @@
 
 | Input | Process | Output |
 |-------|---------|--------|
-| YouTube URL | Download → Extract frames → AI describes each frame → Embed descriptions → Store in vector DB | Searchable visual index |
-| User question | Embed question → Semantic search → Load top-K frames → AI looks at real images | Grounded visual answer |
+| YouTube URL | Download → Extract frames → Describe with vision AI → Embed → Store | Searchable visual + audio index |
+| User question | Embed → Semantic search → Load frames + captions → Vision AI answers | Grounded answer with citations |
 
 ### Key Properties
-- **Visual, not textual**: answers are grounded in what the AI *sees*, not what was *said*
-- **Zero-cost on free tier**: Gemini 2.5 Flash (15 RPM / 1500 RPD) + ChromaDB local
+- **Zero API cost**: runs entirely on local Ollama models — no keys, no quotas, no billing
+- **Hybrid retrieval**: frames and caption chunks coexist in one ChromaDB collection; semantic search retrieves both
+- **Visual grounding**: final answer always uses real JPEG frames, not just stored descriptions
 - **One-command run**: `streamlit run app.py`
-- **Shareable**: deploys to Streamlit Cloud with a public URL
 
 ---
 
-## 2. Why Visual RAG vs Transcript RAG
+## 2. Why Visual + Audio RAG
 
-| Capability | Transcript RAG | Visual RAG (this project) |
-|-----------|---------------|--------------------------|
-| "What was on the whiteboard?" | Cannot answer | Reads text from frame |
-| "What libraries were imported?" | Cannot answer | Reads code from screen |
-| "Describe the diagram shown" | Cannot answer | Describes the diagram |
-| "What did the speaker say?" | Works well | Works (from description) |
+| Question | Transcript-only RAG | This system |
+|----------|-------------------|-------------|
+| "What's on the whiteboard?" | ✗ Cannot answer | ✓ Reads it from the frame |
+| "What libraries were imported?" | ✗ Cannot answer | ✓ Reads the code on screen |
+| "Describe the diagram" | ✗ Cannot answer | ✓ Describes it from the image |
+| "What did the speaker say?" | ✓ Works | ✓ Works (from caption chunks) |
 
-Transcript RAG is blind to anything visual. This system is not.
+Visual-only RAG is blind to spoken content; transcript-only RAG is blind to anything shown on screen. This system indexes both.
 
 ---
 
@@ -63,20 +56,20 @@ Transcript RAG is blind to anything visual. This system is not.
 ```
 YouTube URL
     │
-    ▼
-[yt-dlp] ──────────── download 720p MP4
+    ├─► [yt-dlp] ──────────── download 720p MP4
+    │       │
+    │       └─► [OpenCV] ──── extract 1 JPEG every FRAME_INTERVAL_SECONDS
     │
-    ▼
-[OpenCV] ──────────── extract 1 JPEG frame every N seconds
-    │
-    ▼
-[Gemini 2.5 Flash] ── describe each frame → rich text (vision call)
-    │
-    ▼
-[gemini-embedding-001] embed description → 3072-dim float vector
-    │
-    ▼
-[ChromaDB] ─────────── store: vector + description + timestamp + frame path
+    └─► [yt-dlp] ──────────── download auto-generated captions (VTT)
+            │
+            └─► _parse_vtt() ── chunk into TRANSCRIPT_CHUNK_SECONDS windows
+
+[llava:7b] ── describe each frame → text
+[nomic-embed-text] ── embed descriptions → 768-dim vectors
+                   → ChromaDB  record_type="frame"
+
+[nomic-embed-text] ── embed caption chunks → 768-dim vectors
+                   → ChromaDB  record_type="transcript"
 ```
 
 ### Query Pipeline *(runs on every question)*
@@ -85,40 +78,44 @@ YouTube URL
 User Question
     │
     ▼
-[gemini-embedding-001] embed question → 3072-dim vector (RETRIEVAL_QUERY mode)
+[nomic-embed-text] ── embed → 768-dim query vector
     │
     ▼
-[ChromaDB] ─────────── semantic search → top-K most relevant frame records
+[ChromaDB] ── cosine search → top-K records (frames + transcripts mixed)
+    │          re-sorted by timestamp (chronological order)
+    │
+    ├─► frame records      → load JPEG bytes from disk
+    └─► transcript records → caption text → prompt
     │
     ▼
-[Disk] ─────────────── load actual JPEG files from stored paths
-    │
-    ▼
-[Gemini 2.5 Flash] ── look at real images + question → grounded answer
-    │
-    ▼
-Answer (with frame timestamps cited)
+[llava:7b] ── transcript context + frame images + question → answer
 ```
 
-### Key Design Insight
-> Descriptions are only for *retrieval*. The final answer always uses the *real images*. This means the answer quality is bounded by vision capability, not by the description quality.
+### Key Design Decisions
+
+- **One collection, two record types**: frames and transcript chunks share a ChromaDB collection with a `record_type` field. Semantic search retrieves whichever is most relevant to the question; the query orchestrator routes them to the right part of the prompt.
+- **Re-sort by timestamp**: similarity search ranks by relevance; we then re-sort results chronologically so the model receives content in the order it appeared in the video.
+- **Descriptions are for retrieval only**: the final answer always uses real JPEG images, not stored text descriptions. Description quality affects recall; vision model quality affects answer quality.
+- **Best-effort transcripts**: caption download never aborts ingest. Videos without English captions are indexed as frames-only.
+- **Backward compatibility**: `meta.get("record_type", "frame")` throughout — old records without the field are treated as frames.
 
 ---
 
 ## 4. Tech Stack & Rationale
 
-| Package | Version | Role | Why This Choice |
-|---------|---------|------|----------------|
-| `yt-dlp` | 2026.3.17+ | YouTube downloader | Industry standard, handles format merging automatically |
-| `opencv-python-headless` | 4.13.0+ | Frame extraction | Headless variant — no GUI deps, deploys cleanly on servers |
-| `google-genai` | 1.74.0+ | Gemini SDK | New unified SDK handling both vision generation and embedding |
-| `chromadb` | 0.6.3+ | Vector database | Local, zero-config, in-memory or persistent, no server needed |
-| `streamlit` | latest | Web UI | Fastest path from Python to a shareable web app |
-| `python-dotenv` | latest | Secrets management | Keeps API key out of source code |
-| `Pillow` | latest | Image display in Streamlit | Render retrieved frames in the UI |
+| Package | Version | Role | Why |
+|---------|---------|------|-----|
+| `yt-dlp` | 2026.3.17+ | Download video + captions | Industry standard; handles format selection and VTT download |
+| `opencv-python-headless` | 4.13.0+ | Frame extraction | Headless — no GUI deps, deploys cleanly |
+| `ollama` | 0.6.0+ | SDK for local AI models | Module-level functions, no client object to thread through |
+| `llava:7b` | via Ollama | Vision: describe frames + answer questions | Free, local, capable vision-language model |
+| `nomic-embed-text` | via Ollama | Embeddings: 768-dim vectors | Fast, high-quality local embedding model |
+| `chromadb` | 0.6.3+ | Vector database | In-memory or persistent, zero-config, no server |
+| `streamlit` | 1.45.0+ | Web UI | Fastest path from Python to a shareable web app |
+| `Pillow` | 10.0.0+ | Image display in Streamlit | Render retrieved frames |
 
-**Python**: 3.12  
-**Package manager**: `uv` (local dev) / `pip` + `requirements.txt` (Streamlit Cloud)
+**Python**: 3.12
+**Package manager**: `uv` (local dev) / `pip` + `requirements.txt` (deployment)
 
 ---
 
@@ -127,27 +124,27 @@ Answer (with frame timestamps cited)
 ```
 video-rag/
 │
-├── app.py                    # Streamlit entry point — the only file Streamlit runs
+├── app.py                    # Streamlit entry point
 │
-├── src/                      # All core logic lives here — importable package
+├── src/
 │   ├── __init__.py
-│   ├── config.py             # Centralized settings (env vars, model names, paths)
-│   ├── ingest.py             # Ingestion pipeline (download → extract → describe → index)
-│   ├── query.py              # Query pipeline (embed → search → load → answer)
-│   └── utils.py              # Shared helpers (timestamp formatting, path utils)
+│   ├── config.py             # All settings — env-overridable constants
+│   ├── ingest.py             # Full ingestion pipeline
+│   ├── query.py              # Full query pipeline
+│   └── utils.py              # Timestamp, ID builders, URL parsing
 │
 ├── tests/
 │   ├── __init__.py
-│   ├── test_config.py
-│   ├── test_ingest.py
-│   └── test_query.py
+│   ├── test_config.py        # 7 tests
+│   ├── test_ingest.py        # 42 tests
+│   ├── test_query.py         # 23 tests
+│   └── test_utils.py         # 15 tests
 │
-├── .env                      # Local secrets — NEVER commit
-├── .env.example              # Template committed to git
-├── .gitignore
-├── requirements.txt          # Pinned deps for Streamlit Cloud
-├── packages.txt              # System packages for Streamlit Cloud (ffmpeg)
-├── README.md
+├── scripts/
+│   └── smoke_test.py         # End-to-end test (not pytest) — run directly
+│
+├── requirements.txt          # Pinned deps
+├── packages.txt              # System packages (ffmpeg)
 └── PROJECT_PLAN.md           # This file
 ```
 
@@ -155,329 +152,267 @@ video-rag/
 
 | Concern | File |
 |---------|------|
-| API key, model names, frame interval, paths | `src/config.py` |
-| Download video, extract frames, describe frames, embed, store in ChromaDB | `src/ingest.py` |
-| Embed question, semantic search, load images, generate answer | `src/query.py` |
-| Timestamp formatting, path helpers | `src/utils.py` |
-| UI layout, session state, Streamlit widgets | `app.py` |
+| Model names, frame interval, chunk size, paths | `src/config.py` |
+| Download, extract frames, download captions, parse VTT, describe, embed, store | `src/ingest.py` |
+| Embed question, semantic search, load images, build prompt, generate answer | `src/query.py` |
+| Timestamp formatting, frame/transcript ID builders, video ID extraction | `src/utils.py` |
+| UI layout, session state, progress, chat interface | `app.py` |
 
 ---
 
 ## 6. Implementation Phases
 
-### Phase 1 — Scaffolding & Config
+### Phase 1 — Scaffolding & Config ✓
 
-**Goal**: Empty repo → installable project with all config wired up.
+**Deliverable**: `src/config.py` with all settings as typed constants, env-overridable.
 
-**Steps**:
-1. Initialize git repo
-2. Create `pyproject.toml` / `requirements.txt`
-3. Create `.env.example` and `.gitignore`
-4. Write `src/config.py` — all settings as typed constants loaded from environment
-5. Verify: `python -c "from src.config import settings; print(settings)"` succeeds
-
-**Deliverable**: `src/config.py` with all knobs in one place
-
-**Config values to define**:
 ```python
-GEMINI_API_KEY       # from env
-VISION_MODEL         # "gemini-2.5-flash"
-EMBED_MODEL          # "gemini-embedding-001"  
-EMBED_DIM            # 3072
-FRAME_INTERVAL_SECS  # 30 (tunable)
-JPEG_QUALITY         # 85
-VIDEO_FORMAT         # yt-dlp format string (720p MP4)
-COLLECTION_NAME      # "video_frames"
-TOP_K_RESULTS        # 3
-FRAMES_DIR           # Path to frame storage
-VIDEOS_DIR           # Path to video storage
+VISION_MODEL = "llava:7b"
+EMBED_MODEL  = "nomic-embed-text"
+EMBED_DIM    = 768
+FRAME_INTERVAL_SECONDS   = 30
+TRANSCRIPT_CHUNK_SECONDS = 30
+JPEG_QUALITY  = 85
+VIDEO_FORMAT  = "bestvideo[height<=720][ext=mp4]/best[height<=720]"
+COLLECTION_NAME  = "video_frames"
+TOP_K_RESULTS    = 6
 ```
 
 ---
 
-### Phase 2 — Ingestion Pipeline
+### Phase 2 — Ingestion Pipeline ✓
 
-**Goal**: Given a YouTube URL, produce a populated ChromaDB collection.
+**Deliverable**: `src/ingest.py` — given a YouTube URL, produces a populated ChromaDB collection.
 
-**Steps**:
-1. Write `src/utils.py` → `format_timestamp(seconds) -> str`
-2. Write `src/ingest.py`:
-   - `download_video(url) -> Path`
-   - `extract_frames(video_path) -> list[FrameRecord]`
-   - `describe_frame(client, frame_path) -> str`
-   - `embed_text(client, text, task_type) -> list[float]`
-   - `ingest(url) -> tuple[genai.Client, chromadb.Collection]`
-3. Manual test: run ingest on a short YouTube video (~2 min), verify frames folder populated and ChromaDB has records
+Key functions:
 
-**FrameRecord** (TypedDict or dataclass):
+| Function | What it does |
+|----------|-------------|
+| `download_video(url, dir)` | yt-dlp → 720p MP4, returns `(Path, video_id)` |
+| `extract_frames(video_path, video_id, dir)` | OpenCV → one JPEG every N seconds |
+| `download_transcript(url, video_id, dir)` | yt-dlp → `.en.vtt`, best-effort (returns None if unavailable) |
+| `_parse_vtt(vtt_path, ...)` | Strip inline tags, deduplicate sliding-window lines, chunk into N-second windows |
+| `describe_frame(frame_path)` | `ollama.chat(llava:7b, images=[bytes])` → text description |
+| `embed_text(text)` | `ollama.embeddings(nomic-embed-text)` → `list[float]` (768-dim) |
+| `is_video_indexed(collection, video_id)` | Guard — returns True if already ingested |
+| `ingest(url, work_dir, collection, progress_callback)` | Orchestrator — runs all stages, idempotent |
+
+ChromaDB records:
+
 ```python
+# Frame record
 {
-    "frame_index": int,
-    "timestamp": float,       # seconds from video start
-    "timestamp_str": str,     # "MM:SS" display format
-    "path": Path,             # absolute path to JPEG
+  "record_type": "frame",
+  "video_id": str, "video_url": str,
+  "frame_index": int, "sequence_number": int,
+  "timestamp": float, "timestamp_str": str,
+  "frame_path": str,        # absolute path to JPEG
+}
+
+# Transcript record
+{
+  "record_type": "transcript",
+  "video_id": str, "video_url": str,
+  "sequence_number": int, "frame_index": -1,
+  "timestamp": float, "timestamp_str": str,
+  "frame_path": "",         # empty — no image
 }
 ```
 
-**Rate limit guard**: `time.sleep(2)` between frames (2 calls per frame × 15 RPM = safe)
+IDs: `{video_id}_frame_{frame_index:06d}` and `{video_id}_transcript_{start_seconds:06d}` — the `_frame_` vs `_transcript_` infix prevents collisions.
 
 ---
 
-### Phase 3 — Query Pipeline
+### Phase 3 — Query Pipeline ✓
 
-**Goal**: Given a question + existing collection, return a cited answer.
+**Deliverable**: `src/query.py` — given a question and collection, returns a cited answer.
 
-**Steps**:
-1. Write `src/query.py`:
-   - `embed_question(client, question) -> list[float]` — uses `RETRIEVAL_QUERY` task type
-   - `search_frames(collection, question_vector, k) -> list[FrameResult]`
-   - `answer_question(client, question, frame_paths) -> str`
-   - `query(client, collection, question) -> QueryResult`
-2. Manual test: query the collection built in Phase 2, verify answers are grounded in visuals
+Key functions:
 
-**FrameResult**:
-```python
-{
-    "frame_path": str,
-    "timestamp_str": str,
-    "description": str,    # the stored text description
-    "distance": float,     # ChromaDB similarity score
-}
-```
+| Function | What it does |
+|----------|-------------|
+| `embed_question(question)` | `ollama.embeddings(nomic-embed-text, prompt=question)` |
+| `search_frames(collection, vector, k)` | ChromaDB cosine search → re-sorted by timestamp |
+| `load_frame_images(frame_results)` | Read JPEG bytes; skip transcripts; skip missing files silently |
+| `answer_question(question, frames_with_images, transcript_results)` | Build prompt (transcript text + frame images) → `ollama.chat(llava:7b)` |
+| `query(collection, question, k)` | Orchestrator — embed → search → split by type → load images → answer |
 
-**QueryResult**:
-```python
-{
-    "answer": str,
-    "sources": list[FrameResult],   # top-K frames used
-}
-```
+`query()` splits results by `record_type`:
+- `record_type="frame"` → `load_frame_images()` → sent as images to llava
+- `record_type="transcript"` → caption text → sent as text context to llava
+
+Fallback: if both images AND transcripts are empty (e.g. Streamlit Cloud container reset), return a clear "No content" message without calling the model.
 
 ---
 
-### Phase 4 — Streamlit UI
+### Phase 4 — Streamlit UI ✓
 
-**Goal**: Full working web app with clean UX.
+**Deliverable**: `app.py` — full working web app.
 
-**UI Layout**:
+**Layout**:
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│ SIDEBAR                    │ MAIN AREA                       │
-│ ─────────────────          │ ─────────────────────────────── │
-│ [API Key input]            │  Video RAG — AI That Sees YouTube│
-│ (hidden if in secrets)     │                                 │
-│                            │  [YouTube URL input]            │
-│ Frame Interval: [30]s      │  [Analyze Video] button         │
-│ Top-K Results:  [3]        │                                 │
-│                            │  ── Progress (during ingest) ── │
-│ [Clear session]            │  ✓ Downloading...               │
-│                            │  ✓ Extracting 20 frames...      │
-│                            │  ✓ [12/20] Describing frames... │
-│                            │  ✓ Indexed into ChromaDB        │
-│                            │                                 │
-│                            │  ── Q&A Interface ──            │
-│                            │  [Question input + Send]        │
-│                            │                                 │
-│                            │  AI Answer:                     │
-│                            │  "At 01:30, the whiteboard..."  │
-│                            │                                 │
-│                            │  Supporting frames:             │
-│                            │  [IMG t=01:30] [IMG t=02:00]   │
-└─────────────────────────────────────────────────────────────┘
+│ SIDEBAR                   │ MAIN AREA                        │
+│ ──────────────────────    │ ──────────────────────────────── │
+│ 🎬 Video RAG              │  Video RAG                       │
+│ Locally powered by Ollama │                                  │
+│                           │  [youtube.com/watch?v=...] [Analyze]│
+│ Ollama ✓  Ready           │                                  │
+│                           │  ── st.status (during ingest) ── │
+│ Sources per answer: [6]   │  Downloading...                  │
+│                           │  ████████░░ 8/10 frames          │
+│ [🗑 Clear session]        │  ✓ 10 frames · 12 transcript chunks│
+│                           │                                  │
+│ Indexed                   │  ── Chat interface ──            │
+│ youtube.com/...           │  👤 What is the main topic?      │
+│ · 10 frames               │  🤖 This video covers...         │
+│ · 12 transcript chunks    │     [Sources ▼]                  │
+│                           │                                  │
+│                           │  👤 What was said at 01:30?      │
+│                           │  🤖 At 01:30, the speaker...     │
+│                           │     [Sources ▼]                  │
+│                           │                                  │
+│                           │  ┌─ Ask a question... ──────────┐│
+└───────────────────────────┴─────────────────────────────────┘
 ```
 
-**Streamlit Session State keys**:
+**Session state**:
+
 ```python
-st.session_state["genai_client"]    # genai.Client — reused across questions
-st.session_state["collection"]      # chromadb.Collection — in-memory per session
-st.session_state["video_url"]       # last ingested URL (skip re-ingest if same URL)
-st.session_state["chat_history"]    # list of (question, QueryResult) tuples
-st.session_state["ingested"]        # bool — ingestion complete flag
+st.session_state.collection      # chromadb.EphemeralClient collection
+st.session_state.work_dir        # Path(tempfile.mkdtemp())
+st.session_state.ingested_url    # str | None — one video per session
+st.session_state.frame_count     # int
+st.session_state.transcript_count# int
+st.session_state.chat_history    # list[{question, answer, sources}]
 ```
 
-**Streamlit-specific concerns**:
-- API key: read from `st.secrets["GEMINI_API_KEY"]` first, fall back to sidebar input
-- File storage: use `tempfile.mkdtemp()` so files survive within the session
-- ChromaDB: use `chromadb.EphemeralClient()` — in-memory, no disk persistence needed on cloud
-- Re-ingest guard: check `st.session_state["video_url"] == url` before triggering ingest
-- Progress: use `st.progress()` + `st.status()` during frame processing
+**UX rules**:
+- Analyze button disabled while Ollama is offline (live check on every page load)
+- Same URL → "already indexed" message; different URL → "clear session first" message
+- Sources expander per answer: frame thumbnails with clickable `[MM:SS]` YouTube deep-links; transcript chunks as blockquotes with jump-to links
+- Top-K slider in sidebar wired to `query(k=top_k)` at runtime
 
 ---
 
-### Phase 5 — Testing
+### Phase 5 — Testing ✓
 
-**Goal**: Confidence that each component works in isolation.
+**87 tests, all passing.** Ollama not required to run tests — all AI calls are mocked.
 
-**Tests to write**:
+| File | Tests | What's covered |
+|------|-------|----------------|
+| `test_config.py` | 7 | Defaults, env overrides |
+| `test_utils.py` | 15 | Timestamp format, video ID extraction, ID builders |
+| `test_ingest.py` | 42 | VTT parsing, frame extraction, describe/embed (mocked), orchestrator, transcript records |
+| `test_query.py` | 23 | Embed question, search, image loading, answer building, transcript routing, orchestrator |
 
-| Test file | What it tests |
-|-----------|--------------|
-| `tests/test_config.py` | Settings load correctly, missing key raises immediately |
-| `tests/test_ingest.py` | `format_timestamp`, `extract_frames` (mock video), ChromaDB add |
-| `tests/test_query.py` | `embed_question` task type, `search_frames` returns correct shape |
-
-**Testing approach**:
-- Mock Gemini API calls (no real API calls in tests)
-- Use a tiny synthetic video or pre-extracted frames for `extract_frames` test
-- Test ChromaDB operations with an ephemeral in-process client
+Run with:
+```bash
+pytest tests/
+```
 
 ---
 
 ### Phase 6 — Deployment
 
-**Goal**: Live public URL on Streamlit Cloud.
+**Note**: Ollama requires a machine with sufficient RAM to run the models (~8GB for llava:7b). Streamlit Community Cloud does not provide this — it is suited for CPU-only Python apps.
 
-**Steps**:
-1. Push repo to GitHub (public repo for portfolio)
-2. Add `requirements.txt` with all pinned versions
-3. Add `packages.txt` with `ffmpeg` (needed by yt-dlp for video merging)
-4. Go to share.streamlit.io → New app → point to `app.py`
-5. Add `GEMINI_API_KEY` in Streamlit Cloud secrets (Settings → Secrets)
-6. Verify end-to-end with a test video
+**Deployment options**:
 
----
+| Option | Effort | Cost | Notes |
+|--------|--------|------|-------|
+| Local (`streamlit run app.py`) | None | Free | Best for demos — full capability |
+| Self-hosted VPS (e.g. Hetzner CX31) | Medium | ~€10/mo | Install Ollama + Streamlit, expose port |
+| Docker Compose (Ollama + Streamlit) | Medium | Infrastructure cost | Portable, reproducible |
+| Swap to cloud API (Gemini/OpenAI) | High | API costs | Would require replacing `src/ingest.py` and `src/query.py` calls |
 
-## 7. API & Rate Limit Budget
-
-### Free Tier Limits (Gemini API)
-
-| Model | Limit | Our usage |
-|-------|-------|-----------|
-| Gemini 2.5 Flash | 15 RPM / 1500 RPD | 1 call/frame (describe) + 1 call/question (answer) |
-| gemini-embedding-001 | 10M tokens/min | 1 call/frame (index) + 1 call/question (search) |
-
-### Math for a 10-minute video at 30s intervals
-
-```
-Frames = 600s ÷ 30s = 20 frames
-
-Ingestion:
-  - 20 × describe_frame calls   (Gemini Flash vision)
-  - 20 × embed_text calls       (embedding)
-  - Total: 40 API calls
-
-With 2s sleep between frames:
-  - Wall time ≈ 20 × (describe + embed + 2s sleep) ≈ 3-4 minutes
-  - Peak rate ≈ 2 calls per 2s = 1 RPM per call type — well under 15 RPM limit
-
-Per question:
-  - 1 embed call
-  - 1 vision call (with 3 images)
-  - Total: 2 API calls per question
-```
-
-### Cost: $0 on free tier for learning/demo purposes.
+**For a portfolio demo**: run locally and record a screen capture / GIF for the README. The smoke test output (`smoke_test_output/`) provides sample frames and answers to showcase.
 
 ---
 
-## 8. Streamlit Cloud Deployment SOP
+## 7. Streamlit Cloud Deployment SOP
+
+> Only applicable if you replace Ollama with a cloud AI API. The steps below assume that swap has been made.
 
 ### Pre-deployment Checklist
 
 - [ ] `requirements.txt` exists with all dependencies pinned
 - [ ] `packages.txt` contains `ffmpeg`
-- [ ] `.env` is in `.gitignore`
-- [ ] `.env.example` committed with placeholder values
-- [ ] `app.py` at repo root (or configured entry point)
-- [ ] API key added to Streamlit Cloud secrets, NOT hardcoded
-- [ ] `chromadb.EphemeralClient()` used (not `PersistentClient`) — Streamlit Cloud filesystem is ephemeral
-- [ ] Frame/video dirs use `tempfile.mkdtemp()` rather than hardcoded paths
-
-### Streamlit Secrets Format
-
-In Streamlit Cloud Settings → Secrets:
-```toml
-GEMINI_API_KEY = "your_api_key_here"
-```
-
-In `src/config.py`, read with:
-```python
-import streamlit as st
-key = st.secrets.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
-```
+- [ ] `app.py` at repo root
+- [ ] `chromadb.EphemeralClient()` used (Streamlit Cloud filesystem is ephemeral)
+- [ ] Frame/video dirs use `tempfile.mkdtemp()`
+- [ ] API key added to Streamlit Cloud secrets, not hardcoded
 
 ### Deployment Steps
 
-1. **GitHub**: Push to `main` branch of a public repo
-2. **Streamlit Cloud**: `share.streamlit.io` → New app
-3. **Repository**: Select your repo, branch `main`, file `app.py`
-4. **Secrets**: Paste the TOML block above in Advanced Settings → Secrets
-5. **Deploy**: Click Deploy. First deploy takes ~3 min (installs ffmpeg + Python deps)
-6. **Test**: Paste a short YouTube URL, click Analyze, ask a question
+1. Push repo to GitHub (public)
+2. Go to **share.streamlit.io** → New app
+3. Select your repo, branch `main`, file `app.py`
+4. Add secrets in Advanced Settings
+5. Click Deploy — first deploy takes ~3 min (installs ffmpeg + deps)
 
 ---
 
-## 9. GitHub Portfolio Setup
+## 8. GitHub Portfolio Setup
 
-### Repository Structure for Portfolio Appeal
+### README should contain
 
-```
-README.md should contain:
-  - What it does (1 paragraph)
-  - Architecture diagram (mermaid or image)
-  - Live demo link (Streamlit Cloud URL)
-  - Tech stack badges
-  - How to run locally (5 commands max)
-  - How to deploy your own copy
-```
+- What it does (1 paragraph)
+- Architecture diagram
+- Live demo link or demo GIF
+- Tech stack badges
+- How to run locally (5 commands max)
+- Tuning knobs table
 
-### Suggested README badges
+### Suggested badges
+
 ```markdown
 ![Python](https://img.shields.io/badge/Python-3.12-blue)
-![Streamlit](https://img.shields.io/badge/Streamlit-deployed-red)
-![Gemini](https://img.shields.io/badge/Gemini-2.5%20Flash-orange)
+![Streamlit](https://img.shields.io/badge/Streamlit-1.45+-red)
+![Ollama](https://img.shields.io/badge/Ollama-local-black)
 ![ChromaDB](https://img.shields.io/badge/ChromaDB-0.6.3-green)
 ```
 
-### Local Run (README quickstart)
-```bash
-git clone <your-repo>
-cd video-rag
-cp .env.example .env        # add your GEMINI_API_KEY
-pip install -r requirements.txt
-streamlit run app.py
-```
-
 ---
 
-## 10. Tuning Knobs
+## 9. Tuning Knobs
 
-| Setting | Default | Lower = | Higher = |
+| Setting | Default | Lower → | Higher → |
 |---------|---------|---------|---------|
-| `FRAME_INTERVAL_SECS` | 30 | More frames, more API calls, slower ingest, better coverage | Fewer frames, faster ingest, may miss moments |
-| `TOP_K_RESULTS` | 3 | Fewer images sent to VLM, smaller prompt, faster | More context, better answers, larger prompt |
-| `JPEG_QUALITY` | 85 | Smaller files, faster uploads to Gemini | Higher quality, Gemini sees more detail |
-| `VIDEO_FORMAT` | 720p | Lower res = smaller file | Higher res = more detail but larger download |
+| `FRAME_INTERVAL_SECONDS` | 30 | More frames, slower ingest, better visual coverage | Fewer frames, faster ingest |
+| `TRANSCRIPT_CHUNK_SECONDS` | 30 | Finer-grained caption chunks | Larger chunks, more context per record |
+| `TOP_K_RESULTS` | 6 | Fewer sources, smaller prompt, faster | More context, potentially better answers |
+| `JPEG_QUALITY` | 85 | Smaller files | Higher visual detail for llava |
+| `VISION_MODEL` | `llava:7b` | — | `llava:13b` for better accuracy (slower) |
 
 ---
 
-## 11. Common Errors & Fixes
+## 10. Common Errors & Fixes
 
 | Error | Cause | Fix |
 |-------|-------|-----|
-| `KeyError: GEMINI_API_KEY` | `.env` not loaded or key missing | Check `.env` file exists and `load_dotenv()` called before `os.environ[]` |
-| `CHROMA_TELEMETRY` noise in logs | `import chromadb` before setting env var | Set `os.environ["CHROMA_TELEMETRY"] = "false"` **before** `import chromadb` |
-| `ResourceExhausted: 429` | Hit Gemini rate limit | Increase sleep between frames or reduce `FRAME_INTERVAL_SECS` |
-| `Could not open video` | yt-dlp downloaded webm not mp4 | Check `VIDEO_FORMAT` string; add `ffmpeg` to `packages.txt` |
-| `dimension mismatch` in ChromaDB | EMBED_DIM doesn't match model output | Ensure `EMBED_DIM = 3072` for `gemini-embedding-001` |
-| Streamlit session resets on redeploy | New deployment clears in-memory state | Expected behavior — user must re-ingest. No fix needed for demo. |
-| `noplaylist` skips single video | URL is a playlist URL, not single video | Use single video URLs, not playlist/channel URLs |
+| `Cannot reach Ollama` | Ollama not running | Run `ollama serve` in a terminal |
+| `Missing models: llava:7b` | Model not pulled | `ollama pull llava:7b` |
+| `Could not open video` | yt-dlp downloaded webm, ffmpeg missing | Install ffmpeg: `brew install ffmpeg` |
+| `dimension mismatch` in ChromaDB | EMBED_DIM doesn't match model | Ensure `EMBED_DIM=768` matches `nomic-embed-text` output |
+| `CHROMA_TELEMETRY` noise in logs | `import chromadb` before env var | Set `os.environ["CHROMA_TELEMETRY"] = "false"` before importing chromadb |
+| Frame thumbnails missing in UI | Session reset cleared temp dir | Re-ingest — use Clear session then Analyze again |
+| No transcript chunks indexed | Video has no English auto-captions | Expected — pipeline indexes frames only |
+| Streamlit session resets | New browser tab or server restart | Expected — re-ingest the video |
 
 ---
 
 ## Build Order Summary
 
 ```
-Phase 1 (Config)
-    → Phase 2 (Ingest)
-        → Phase 3 (Query)
-            → Phase 4 (Streamlit UI)
-                → Phase 5 (Tests)
-                    → Phase 6 (Deploy)
+Phase 1 (Config)     ✓
+    → Phase 2 (Ingest)      ✓
+        → Phase 3 (Query)       ✓
+            → Phase 4 (UI)          ✓
+                → Phase 5 (Tests)       ✓  87/87 passing
+                    → Phase 6 (Deploy)      — see deployment options above
 ```
-
-Each phase has a clear deliverable. We do not move to the next phase until the current one works end-to-end.
 
 ---
 
