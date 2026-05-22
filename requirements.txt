@@ -1,0 +1,14 @@
+# Pinned for Streamlit Cloud deployment
+# Update versions after testing locally with: pip freeze | grep <package>
+
+yt-dlp>=2026.3.17
+opencv-python-headless>=4.13.0
+ollama>=0.6.0
+chromadb>=0.6.3
+streamlit>=1.45.0
+python-dotenv>=1.0.0
+Pillow>=10.0.0
+
+# Dev / testing (not needed on Streamlit Cloud but harmless to include)
+pytest>=8.0.0
+pytest-mock>=3.14.0
